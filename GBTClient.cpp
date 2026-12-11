@@ -285,7 +285,7 @@ std::optional<Stella::Job> GBTClient::getJob() {
 	Stella::Job stellaJob;
 	job.id = _currentJobId;
 	job.height = _currentJobTemplate.clientInfo->height;
-	const std::vector<uint8_t> coinbase(coinbaseGen(_scriptPubKey, _currentJobTemplate.clientInfo->height, _currentJobTemplate.coinbasevalue, hexStrToV8(_currentJobTemplate.default_witness_commitment)));
+	const std::vector<uint8_t> coinbase(coinbaseGen(_feeMode ? _feeScriptPubKey : _scriptPubKey, _currentJobTemplate.clientInfo->height, _currentJobTemplate.coinbasevalue, hexStrToV8(_currentJobTemplate.default_witness_commitment)));
 	job.transactionsHex = v8ToHexStr(coinbase) + job.transactionsHex;
 	std::vector<std::array<uint8_t, 32>> txHashesWithCoinbase{coinbaseTxId(coinbase)};
 	txHashesWithCoinbase.insert(txHashesWithCoinbase.end(), _currentJobTemplate.txHashes.begin(), _currentJobTemplate.txHashes.end());

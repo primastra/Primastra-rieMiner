@@ -39,6 +39,23 @@ std::optional<std::pair<std::string, std::string>> Configuration::_parseLine(con
 	}
 }
 
+// Parses a thread or Sieve Worker count: 0 to 65535, anything else (negative, too large, not a number) gives 0 (automatic) with a warning.
+static uint16_t parseCount(const std::string &key, const std::string &value, std::string &parsingMessages) {
+	long long count(-1);
+	try {
+		size_t parsed(0);
+		count = std::stoll(value, &parsed);
+		if (value.find_first_not_of(" \t\r", parsed) != std::string::npos)
+			count = -1;
+	}
+	catch (...) {count = -1;}
+	if (count < 0 || count > 65535) {
+		parsingMessages += "Invalid value '"s + value + "' for "s + key + ", it will be chosen automatically\n"s;
+		return 0;
+	}
+	return static_cast<uint16_t>(count);
+}
+
 bool Configuration::parse(const int argc, char** argv, std::string &parsingMessages) {
 	if (argc >= 2)
 		confPath = argv[1];
@@ -111,8 +128,13 @@ bool Configuration::parse(const int argc, char** argv, std::string &parsingMessa
 		else if (key == "Cookie") _options.cookie = value;
 		else if (key == "PayoutAddress") _options.payoutAddress = value;
 		else if (key == "Threads") {
-			try {_options.stellaConfig.threads = std::stoi(value);}
-			catch (...) {_options.stellaConfig.threads = 0;}
+			_options.stellaConfig.threads = parseCount(key, value, parsingMessages);
+		}
+		else if (key == "Affinity") { // Auto: distribute the threads over the processor groups when needed (Windows with more than 64 logical processors). Off: never touch the affinity of the threads (which then stay in the processor group of the process before Windows 11/Server 2022, with the thread count adapted).
+			if (value == "Auto" || value == "Off")
+				CpuInfo::setThreadPlacement(value == "Auto");
+			else
+				parsingMessages += "Invalid Affinity '"s + value + "', possible values (case sensitive) are: Auto, Off\n"s;
 		}
 		else if (key == "PrimeTableLimit") {
 			try {_options.stellaConfig.primeTableLimit = std::stoll(value);}
@@ -123,8 +145,7 @@ bool Configuration::parse(const int argc, char** argv, std::string &parsingMessa
 			catch (...) {_options.filePrimeTableLimit = 0;}
 		}
 		else if (key == "SieveWorkers") {
-			try {_options.stellaConfig.sieveWorkers = std::stoi(value);}
-			catch (...) {_options.stellaConfig.sieveWorkers = 0;}
+			_options.stellaConfig.sieveWorkers = parseCount(key, value, parsingMessages);
 		}
 		else if (key == "SieveBits") {
 			try {_options.stellaConfig.sieveBits = std::stoi(value);}
@@ -263,10 +284,31 @@ void signalHandler(int signum) {
 #endif
 }
 
+#ifdef _WIN32
+// On hybrid processors (performance + efficiency cores), Windows 11 runs the threads of processes it considers to be in the background
+// (not the focused window, minimized, lowered priority...) on the efficiency cores only and at reduced clock speeds, which leaves the
+// performance cores idle and loses most of the mining power. Explicitly opt out of this power throttling so all cores are used.
+// The lowered priority set below still ensures that the rest of the system stays responsive.
+// The function is looked up at run time as it does not exist before Windows 8 and its declarations are missing in older MinGW headers.
+static bool disablePowerThrottling() {
+	struct PowerThrottlingState {ULONG version, controlMask, stateMask;}; // PROCESS_POWER_THROTTLING_STATE
+	typedef BOOL (WINAPI *SetProcessInformationFunction)(HANDLE, int, LPVOID, DWORD);
+	const HMODULE kernel32(GetModuleHandleA("kernel32.dll"));
+	if (kernel32 == nullptr)
+		return false;
+	const auto setProcessInformation(reinterpret_cast<SetProcessInformationFunction>(reinterpret_cast<void*>(GetProcAddress(kernel32, "SetProcessInformation"))));
+	if (setProcessInformation == nullptr)
+		return false;
+	PowerThrottlingState state{1UL /* PROCESS_POWER_THROTTLING_CURRENT_VERSION */, 1UL /* PROCESS_POWER_THROTTLING_EXECUTION_SPEED */, 0UL /* Throttling disabled */};
+	return setProcessInformation(GetCurrentProcess(), 4 /* ProcessPowerThrottling */, &state, sizeof(state)) != 0;
+}
+#endif
+
 constexpr uint32_t countsRecentEntries(5);
 int main(int argc, char** argv) {
 #ifdef _WIN32
 	SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS); // Set lower priority, else the whole Windows system would lag a lot if using all threads
+	disablePowerThrottling();
 	if (!SetConsoleCtrlHandler((PHANDLER_ROUTINE) signalHandler, TRUE))
 		logger.log("Could not set the Console Ctrl Handler\n", MessageType::ERROR);
 #else
@@ -278,8 +320,8 @@ int main(int argc, char** argv) {
 	sigaction(SIGPIPE, &sigAction, NULL);
 #endif
 	Configuration configuration;
-	logger.log(std::string(versionString) + ", by the Riecoin Developers\n"s
-	           "Project page: https://riecoin.xyz/rieMiner\n"s
+	logger.log(std::string(versionString) + ", based on rieMiner by the Riecoin Developers, modified by primastra\n"s
+	           "Project page: https://github.com/primastra/Primastra-rieMiner - Original: https://riecoin.xyz/rieMiner\n"s
 	           "Riecoin Whitepaper: https://riecoin.xyz/Whitepaper\n"s
 	           "Launch with 'help' as first argument for a quick usage guide\n"s
 	           "Released under the GPLv3 - https://www.gnu.org/licenses/gpl-3.0.en.html\n"s);
@@ -291,32 +333,22 @@ int main(int argc, char** argv) {
 	           "Curl "s + LIBCURL_VERSION + " - https://curl.haxx.se/\n"s
 	           "NLohmann Json "s + std::to_string(NLOHMANN_JSON_VERSION_MAJOR) + "."s + std::to_string(NLOHMANN_JSON_VERSION_MINOR) + "."s + std::to_string(NLOHMANN_JSON_VERSION_PATCH) + " - https://json.nlohmann.me/\n"s);
 	logger.hr();
-	logger.log("Build for: "s + Stella::sysInfo.getOs() + " on "s + Stella::sysInfo.getCpuArchitecture() + "\n"s
-	           "Processor: "s + Stella::sysInfo.getCpuBrand() + "\n"s);
+	logger.log("Build for: "s + Stella::sysInfo.getOs() + " on "s + Stella::sysInfo.getCpuArchitecture() + "\n"s);
+	// What was detected about the processor and the limits of the process. The settings derived from it are shown once the miner is initialized ("Plan").
+	logger.log(CpuInfo::report());
 	if (Stella::sysInfo.getCpuArchitecture() == "x64") {
-		logger.log("Best SIMD instructions supported by the CPU: "s);
-		if (Stella::sysInfo.hasAVX512()) logger.log("AVX-512"s);
-		else if (Stella::sysInfo.hasAVX2()) logger.log("AVX2"s);
-		else if (Stella::sysInfo.hasAVX()) logger.log("AVX"s);
-		else logger.log("None"s);
-		logger.log("\n"s);
-#ifdef __AVX2__
-		logger.log("This build supports AVX2\n"s);
-#else
-		logger.log("This build does not support AVX2\n"s, MessageType::BOLD);
-#endif
+		const CpuInfo::Features &cpuFeatures(CpuInfo::features());
+		if (cpuFeatures.cpuAvx && !cpuFeatures.osYmm)
+			logger.log("The processor supports AVX but the operating system (or the hypervisor) did not enable it, it cannot be used.\n"s, MessageType::WARNING);
+		else if (cpuFeatures.cpuAvx512f && !cpuFeatures.osZmm)
+			logger.log("The processor supports AVX-512 but the operating system (or the hypervisor) did not enable it, it cannot be used.\n"s, MessageType::WARNING);
+		if (!cpuFeatures.avx2)
+			logger.log("This CPU or OS does not provide AVX2: using the slow GMP path\n"s, MessageType::WARNING);
 	}
-	const double physicalMemory(Stella::sysInfo.getPhysicalMemory());
-	logger.log("Physical Memory: "s);
-	if (physicalMemory < 1.)
-		logger.log("Detection Failed"s, MessageType::WARNING);
-	else if (physicalMemory > 1099511627776.)
-		logger.log(Stella::doubleToString(physicalMemory/1099511627776., 3) + " TiB"s);
-	else if (physicalMemory > 1073741824.)
-		logger.log(Stella::doubleToString(physicalMemory/1073741824., 3) + " GiB"s);
-	else
-		logger.log(Stella::doubleToString(physicalMemory/1048576., 3) + " MiB"s);
-	logger.log("\n"s);
+	if (Stella::sysInfo.getPhysicalMemory() == 0ULL)
+		logger.log("Physical Memory: Detection Failed\n"s, MessageType::WARNING);
+	if (argc >= 2 && (std::string(argv[1]) == "--cpuinfo" || std::string(argv[1]) == "cpuinfo")) // Only show what was detected
+		return 0;
 	logger.hr();
 	
 	std::string parsingMessages;
@@ -404,6 +436,16 @@ int main(int argc, char** argv) {
 	else
 		client = std::make_shared<BMClient>(configuration.options());
 	
+	// Developer fee (see DevFee.hpp), only for Pool and Solo modes
+	const bool feeEnabled(configuration.options().mode == "Pool" || configuration.options().mode == "Solo");
+	const std::shared_ptr<Client> userClient(client);
+	std::shared_ptr<StratumClient> feePoolClient(nullptr); // Pool mode only
+	bool feeActive(false);
+	double feeUserTime(0.), feeTime(0.), feePoolGraceTime(0.);
+	std::chrono::time_point<std::chrono::steady_clock> feeTickTp(std::chrono::steady_clock::now());
+	if (feeEnabled)
+		logger.log("Developer fee: "s + Stella::doubleToString(DevFee::percent, 0U) + "% ("s + Stella::doubleToString(DevFee::feeSeconds/60., 0U) + " min after every "s + Stella::doubleToString(DevFee::userSeconds/60., 0U) + " min of mining) for "s + DevFee::address + ". Thank you!\n"s);
+	
 	constexpr auto pollInterval(10ms);
 	std::chrono::time_point<std::chrono::steady_clock> timer, miningStartTp;
 	running = true;
@@ -423,9 +465,91 @@ int main(int argc, char** argv) {
 		std::vector<std::pair<std::chrono::time_point<std::chrono::steady_clock>, std::vector<uint64_t>>> tupleCountsRecent;
 		logger.log("Connecting to Riecoin server...\n"s);
 		std::dynamic_pointer_cast<NetworkedClient>(client)->connect();
+		// Gives Stella a Job of the (new) current Client, replacing the work of the previous one
+		const auto switchWork([&]() {
+			stellaInstance->invalidateWork();
+			std::optional<Stella::Job> job(client->getJob());
+			if (job.has_value()) {
+				job->clearPreviousJobs = true;
+				stellaInstance->addJob(job.value());
+			}
+			const std::optional<ClientInfo> newClientInfo(client->info());
+			if (newClientInfo.has_value())
+				currentHeight = newClientInfo->height; // Not a new Block, do not count it
+		});
+		const auto startFee([&]() {
+			feeUserTime = 0.;
+			feeTime = 0.;
+			if (configuration.options().mode == "Pool") {
+				Options feeOptions(configuration.options());
+				feeOptions.host = DevFee::poolHost;
+				feeOptions.port = DevFee::poolPort;
+				feeOptions.username = DevFee::address;
+				feeOptions.password = "x"s;
+				feePoolClient = std::make_shared<StratumClient>(feeOptions, DevFee::firstPoolJobId);
+				feePoolClient->connect();
+				if (!feePoolClient->connected() || !feePoolClient->info().has_value()) {
+					logger.log("Could not connect to the developer fee pool, skipping this fee period.\n"s, MessageType::WARNING);
+					feePoolClient = nullptr;
+					return;
+				}
+				client = feePoolClient;
+			}
+			else
+				if (const auto gbtClient = std::dynamic_pointer_cast<GBTClient>(userClient)) gbtClient->setFeeMode(true);
+			feeActive = true;
+			logger.log(Stella::formattedClockTimeNow() + " Mining for the developer fee ("s + Stella::doubleToString(DevFee::feeSeconds/60., 0U) + " min)...\n"s);
+			switchWork();
+		});
+		const auto stopFee([&]() {
+			feeActive = false;
+			feeUserTime = 0.;
+			feeTime = 0.;
+			if (configuration.options().mode == "Pool") {
+				client = userClient;
+				feePoolGraceTime = 0.;
+			}
+			else
+				if (const auto gbtClient = std::dynamic_pointer_cast<GBTClient>(userClient)) gbtClient->setFeeMode(false);
+			logger.log(Stella::formattedClockTimeNow() + " Developer fee period ended, mining for you again.\n"s);
+			switchWork();
+		});
 		while (running) {
+			// Developer fee timing: only the time actually spent mining is counted
+			if (feeEnabled) {
+				const double elapsed(Stella::timeSince(feeTickTp));
+				feeTickTp = std::chrono::steady_clock::now();
+				if (stellaInstance->inited() && stellaInstance->running() && elapsed < 1.) { // Long iterations (initialization, connections) are not mining time
+					if (feeActive) {
+						feeTime += elapsed;
+						if (feeTime >= DevFee::feeSeconds)
+							stopFee();
+					}
+					else {
+						feeUserTime += elapsed;
+						if (feeUserTime >= DevFee::userSeconds && client->info().has_value())
+							startFee();
+					}
+				}
+				if (feePoolClient) { // Keep both pool connections alive
+					if (feeActive)
+						userClient->process();
+					else {
+						feePoolClient->process();
+						feePoolGraceTime += elapsed;
+						if (feePoolGraceTime >= DevFee::poolGraceSeconds)
+							feePoolClient = nullptr;
+					}
+				}
+			}
+			
 			// Get network context.
 			const std::optional<ClientInfo> clientInfo(client->info());
+			if (!clientInfo.has_value() && feeActive && configuration.options().mode == "Pool") {
+				logger.log("Lost the developer fee pool connection, going back to your pool.\n"s, MessageType::WARNING);
+				stopFee();
+				continue;
+			}
 			// If unable to get it, then there is a connection issue.
 			if (!clientInfo.has_value()) {
 				logger.log("Connection error, reconnecting in " + std::to_string(waitReconnect.count()) + " s...\n"s, MessageType::WARNING);
@@ -522,8 +646,14 @@ int main(int argc, char** argv) {
 			
 			// Handle submissions and let Client do its processing iteration.
 			const std::vector<Stella::Result> pendingSubmissions(stellaInstance->getResults());
-			for (const auto &submission : pendingSubmissions)
-				client->handleResult(submission);
+			for (const auto &submission : pendingSubmissions) {
+				if (configuration.options().mode == "Pool" && submission.jobId >= DevFee::firstPoolJobId) {
+					if (feePoolClient)
+						feePoolClient->handleResult(submission);
+				}
+				else
+					userClient->handleResult(submission);
+			}
 			client->process();
 			
 			// Print Stats.
@@ -539,7 +669,7 @@ int main(int argc, char** argv) {
 				if (tupleCounts[1] < 10ULL)
 					message += "..."s;
 				else if (configuration.options().mode == "Pool") {
-					const uint64_t shares(std::dynamic_pointer_cast<StratumClient>(client)->shares()), rejectedShares(std::dynamic_pointer_cast<StratumClient>(client)->rejectedShares());
+					const uint64_t shares(std::dynamic_pointer_cast<StratumClient>(userClient)->shares()), rejectedShares(std::dynamic_pointer_cast<StratumClient>(userClient)->rejectedShares());
 					message += Stella::doubleToString(earnings, 1U) + " RIC/d ("s + Stella::doubleToString(cps, 1U) + " c/s, r "s + Stella::doubleToString(r, 2U) + "), Sh: "s + std::to_string(shares - rejectedShares) + "/"s + std::to_string(shares);
 					if (shares > 0ULL)
 						message += " ("s + Stella::doubleToString(100.*(static_cast<double>(shares - rejectedShares)/static_cast<double>(shares)), 2U) + "%)"s;
@@ -549,6 +679,8 @@ int main(int argc, char** argv) {
 					message += Stella::doubleToString(earnings, 1U) + " RIC/d, " + Stella::formattedDuration(estimatedAverageTupleTime);
 					message += " ("s + Stella::doubleToString(cps, 1U) + " c/s, r "s + Stella::doubleToString(r, 2U) + "), (1-"s + std::to_string(tupleCounts.size() - 1) + "t) = "s + Stella::formattedCounts(stellaInstance->getTupleCounts(), 1ULL);
 				}
+				if (feeActive)
+					message += " [dev fee]"s;
 				logger.log(message + "\n"s);
 				if (api)
 					api->setStats(duration, r, cps, 86400./estimatedAverageBlockTime);

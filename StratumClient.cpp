@@ -5,7 +5,7 @@
 #include "Client.hpp"
 #include "Stella.hpp"
 
-constexpr const char* userAgent("rieMiner/2507");
+constexpr const char* userAgent("rieMiner/2610-primastra");
 
 static std::array<uint8_t, 32> calculateMerkleRootStratum(const std::vector<std::array<uint8_t, 32>> &merkleBranches) {
 	std::array<uint8_t, 32> merkleRoot{};
@@ -240,6 +240,7 @@ void StratumClient::connect() {
 		_extraNonce1 = {};
 		_extraNonce2Len = 0;
 		_currentJobTemplate = JobTemplate();
+		_receiveBuffer.clear();
 		_lastPoolMessageTp = std::chrono::steady_clock::now();
 		_state = UNSUBSCRIBED;
 		_jsonId = 0U;
@@ -251,6 +252,7 @@ void StratumClient::connect() {
 		if (_proxy != "")
 			curl_easy_setopt(_curl, CURLOPT_PROXY, _proxy.c_str());
 		curl_easy_setopt(_curl, CURLOPT_CONNECT_ONLY, 1L);
+		curl_easy_setopt(_curl, CURLOPT_CONNECTTIMEOUT, 5L); // Do not block the main loop for minutes if the server cannot be reached
 		CURLcode cc(curl_easy_perform(_curl));
 		if (cc != CURLE_OK) {
 			logger.log("Could not connect to Server: Curl Error "s + std::to_string(cc) + " - "s + curl_easy_strerror(cc) + "\n"s, MessageType::ERROR);
@@ -327,42 +329,71 @@ void StratumClient::process() {
 		_pendingShares.clear();
 	}
 	_submitMutex.unlock();
-	// Get server data
-	constexpr std::size_t bufferSize(4096);
+	// Get server data. Read everything that is available: a message can be longer than the buffer or split over several reads, so only complete lines are processed
+	// and the rest is kept for the next call.
+	constexpr std::size_t bufferSize(16384);
 	char buffer[bufferSize];
-	memset(&buffer, 0, bufferSize);
-	size_t bytesReceived(0);
-	CURLcode cc(curl_easy_recv(_curl, buffer, bufferSize - 1U, &bytesReceived));
-	if (bytesReceived == 0) { // No data received.
-		if (Stella::timeSince(_lastPoolMessageTp) > stratumTimeOut)
-			logger.log("Received nothing from the pool since a long time, disconnection assumed.\n"s, MessageType::WARNING);
+	size_t totalReceived(0);
+	while (true) {
+		size_t bytesReceived(0);
+		const CURLcode cc(curl_easy_recv(_curl, buffer, bufferSize, &bytesReceived));
+		if (bytesReceived > 0) {
+			_receiveBuffer.append(buffer, bytesReceived);
+			totalReceived += bytesReceived;
+			continue;
+		}
+		if (totalReceived > 0 && cc == CURLE_AGAIN) // Got data and nothing more is waiting
+			break;
+		if (totalReceived == 0) { // No data received.
+			if (Stella::timeSince(_lastPoolMessageTp) > stratumTimeOut)
+				logger.log("Received nothing from the pool since a long time, disconnection assumed.\n"s, MessageType::WARNING);
+			else if (cc == CURLE_OK)
+				logger.log("Connection closed by the pool.\n"s, MessageType::WARNING);
+			else if (cc != CURLE_AGAIN)
+				logger.log("Error receiving work data from pool: "s + std::strerror(errno) + "\n"s, MessageType::ERROR);
+			else // Nothing went wrong, it is expected to get nothing most of the times due to the non blocking socket.
+				return;
+		}
 		else if (cc == CURLE_OK)
 			logger.log("Connection closed by the pool.\n"s, MessageType::WARNING);
-		else if (cc != CURLE_AGAIN)
+		else
 			logger.log("Error receiving work data from pool: "s + std::strerror(errno) + "\n"s, MessageType::ERROR);
-		else // Nothing went wrong, it is expected to get nothing most of the times due to the non blocking socket.
-			return;
 		_socket = -1;
 		_state = UNSUBSCRIBED;
 		_connected = false;
+		_receiveBuffer.clear();
 		std::lock_guard<std::mutex> lock(_jobMutex);
 		_currentJobTemplate.clientInfo = {};
 		return;
 	}
 	_lastPoolMessageTp = std::chrono::steady_clock::now();
-	logger.logDebug("Received: "s + buffer);
-	// Sometimes, the pool sends multiple lines in a single response (example, if a share is found immediately before a mining.notify). We need to process all of them.
-	std::stringstream resultSS(buffer);
-	std::string line;
-	while (std::getline(resultSS, line)) {
+	// The pool can send several lines at once (for example if a share is found immediately before a mining.notify). Process every complete line.
+	std::size_t lineStart(0), lineEnd;
+	while ((lineEnd = _receiveBuffer.find('\n', lineStart)) != std::string::npos) {
+		std::string line(_receiveBuffer, lineStart, lineEnd - lineStart);
+		lineStart = lineEnd + 1U;
+		if (!line.empty() && line.back() == '\r') line.pop_back();
+		if (line.empty()) continue;
+		logger.logDebug("Received: "s + line + "\n"s);
 		_processMessage(line);
 		if (_state == UNSUBSCRIBED) {
 			_socket = -1;
 			_connected = false;
+			_receiveBuffer.clear();
 			std::lock_guard<std::mutex> lock(_jobMutex);
 			_currentJobTemplate.clientInfo = {};
 			return;
 		}
+	}
+	_receiveBuffer.erase(0, lineStart);
+	if (_receiveBuffer.size() > 1048576U) { // A line this long is not a valid message
+		logger.log("Received an invalid message from the pool.\n"s, MessageType::ERROR);
+		_socket = -1;
+		_state = UNSUBSCRIBED;
+		_connected = false;
+		_receiveBuffer.clear();
+		std::lock_guard<std::mutex> lock(_jobMutex);
+		_currentJobTemplate.clientInfo = {};
 	}
 }
 

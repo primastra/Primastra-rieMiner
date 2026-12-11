@@ -3,6 +3,7 @@
 #ifndef HEADER_Stella_hpp
 #define HEADER_Stella_hpp
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cassert>
@@ -10,6 +11,7 @@
 #include <condition_variable>
 #include <deque>
 #include <fstream>
+#include <functional>
 #include <gmpxx.h>
 #include <iomanip>
 #include <iostream>
@@ -22,10 +24,20 @@
 #include <thread>
 #include <vector>
 
+#include "CpuInfo.hpp"
 #ifdef __SSE2__
 #include <immintrin.h>
-#ifdef __AVX2__
+#ifdef __x86_64__
+// x64 builds contain the code for every instruction set (AVX, AVX2, AVX-512 F, AVX-512 IFMA) and choose at run time what the processor and the operating system support.
+// So that the binary also starts on processors without AVX2, the code is built for the baseline x86-64 and only the functions marked with STELLA_TARGET_AVX2
+// (and the separately compiled fermat28/fermat28avx512/fermat52 files) may contain AVX2 or AVX-512 instructions.
+#define STELLA_X64
+#define STELLA_TARGET_AVX2 __attribute__((target("avx2")))
+#define STELLA_TARGET_AVX2FMA __attribute__((target("avx2,fma,popcnt")))
+#define STELLA_TARGET_AVX512 __attribute__((target("avx512f,fma,popcnt")))
 #include "ispc/fermat.h"
+#include "fermat28.hpp"
+#include "fermat52.hpp"
 #endif
 #endif
 
@@ -42,18 +54,20 @@ using namespace std::string_literals;
 
 namespace Stella {
 class SysInfo {
-	std::string _os, _cpuArchitecture, _cpuBrand;
-	uint64_t _physicalMemory;
-	bool _avx, _avx2, _avx512;
+	std::string _os, _cpuArchitecture;
 public:
 	SysInfo();
 	std::string getOs() const {return _os;}
-	uint64_t getPhysicalMemory() const {return _physicalMemory;}
+	uint64_t getPhysicalMemory() const {return CpuInfo::effectiveRam();} // Physical memory, or the Cgroup memory limit if there is a smaller one (containers). 0 if unknown.
 	std::string getCpuArchitecture() const {return _cpuArchitecture;}
-	std::string getCpuBrand() const {return _cpuBrand;}
-	bool hasAVX() const {return _avx;}
-	bool hasAVX2() const {return _avx2;}
-	bool hasAVX512() const {return _avx512;}
+	std::string getCpuBrand() const {return CpuInfo::features().brand;}
+	// Instruction sets that can actually be used: supported by the processor and with their registers enabled by the operating system. See CpuInfo.hpp.
+	bool hasAVX() const {return CpuInfo::features().avx;}
+	bool hasAVX2() const {return CpuInfo::features().avx2;}
+	bool hasFMA() const {return CpuInfo::features().fma;}
+	bool hasBMI2() const {return CpuInfo::features().bmi2;}
+	bool hasAVX512() const {return CpuInfo::features().avx512f;}
+	bool hasAVX512IFMA() const {return CpuInfo::features().avx512ifma;}
 };
 
 inline SysInfo sysInfo;
@@ -138,6 +152,134 @@ public:
 	}
 };
 
+// The Tasks, in queues per placement group (see CpuInfo: threads bound to the processors sharing a L3 cache). Each group has two queues: 0 for the Tasks that feed the other ones
+// (Sieve Tasks) and 1 for the Check Tasks. A thread takes the Tasks of its group from the front, by default from the queue 0 first, like with a single queue where the Sieve Tasks
+// are pushed to the front. When a thread is dedicated to the Check Tasks (see _doTasks), it looks at the queue 1 first. When its group has no Task at all, a thread takes
+// the last one of another group, so that no thread ever waits while there is work somewhere.
+template<class T> class GroupedTsQueue {
+	struct Queue {
+		std::deque<T> q[2];
+		std::mutex m;
+	};
+	std::vector<std::unique_ptr<Queue>> _queues;
+	std::mutex _sleepMutex;
+	std::condition_variable _sleepCv;
+	std::atomic<uint32_t> _sleepers{0};
+	void _wake() {
+		if (_sleepers.load() > 0) {
+			std::lock_guard<std::mutex> lock(_sleepMutex);
+			_sleepCv.notify_one();
+		}
+	}
+public:
+	GroupedTsQueue() {setGroups(1);}
+	void setGroups(const uint32_t groups) { // Only when no thread is using the queue.
+		_queues.clear();
+		for (uint32_t i(0) ; i < std::max(groups, 1U) ; i++)
+			_queues.push_back(std::make_unique<Queue>());
+	}
+	uint32_t groups() const {return _queues.size();}
+	void push_back(const T &item, const uint32_t group, const uint32_t which = 1) {
+		{
+			Queue &queue(*_queues[group % _queues.size()]);
+			std::lock_guard<std::mutex> lock(queue.m);
+			queue.q[which].push_back(item);
+		}
+		_wake();
+	}
+	void push_front(const T &item, const uint32_t group, const uint32_t which = 0) {
+		{
+			Queue &queue(*_queues[group % _queues.size()]);
+			std::lock_guard<std::mutex> lock(queue.m);
+			queue.q[which].push_front(item);
+		}
+		_wake();
+	}
+	bool try_pop_front(T& item, const uint32_t group, const uint32_t first = 0) {
+		const uint32_t n(_queues.size());
+		{
+			Queue &queue(*_queues[group % n]);
+			std::lock_guard<std::mutex> lock(queue.m);
+			for (uint32_t i(0) ; i < 2 ; i++) {
+				auto &q(queue.q[first ^ i]);
+				if (!q.empty()) {
+					item = q.front();
+					q.pop_front();
+					return true;
+				}
+			}
+		}
+		for (uint32_t i(1) ; i < n ; i++) {
+			Queue &queue(*_queues[(group + i) % n]);
+			std::lock_guard<std::mutex> lock(queue.m);
+			for (uint32_t j(0) ; j < 2 ; j++) {
+				auto &q(queue.q[1U - j]); // Rather a Check Task: it needs no data of the other group
+				if (!q.empty()) {
+					item = q.back();
+					q.pop_back();
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+	bool try_pop_front_of(T& item, const uint32_t group, const uint32_t which) { // Only from the given queue of the group
+		Queue &queue(*_queues[group % _queues.size()]);
+		std::lock_guard<std::mutex> lock(queue.m);
+		if (queue.q[which].empty()) return false;
+		item = queue.q[which].front();
+		queue.q[which].pop_front();
+		return true;
+	}
+	T blocking_pop_front(const uint32_t group, const uint32_t first = 0) { // Blocks until an item is available to pop
+		T item;
+		if (try_pop_front(item, group, first)) return item;
+		std::unique_lock<std::mutex> lock(_sleepMutex);
+		_sleepers++; // From now on, whoever pushes an item notifies (after the check below, as it needs the mutex).
+		while (!try_pop_front(item, group, first))
+			_sleepCv.wait(lock);
+		_sleepers--;
+		return item;
+	}
+	void clear() {
+		for (auto &queue : _queues) {
+			std::lock_guard<std::mutex> lock(queue->m);
+			queue->q[0].clear();
+			queue->q[1].clear();
+		}
+	}
+	uint32_t size() {
+		uint32_t s(0);
+		for (auto &queue : _queues) {
+			std::lock_guard<std::mutex> lock(queue->m);
+			s += queue->q[0].size() + queue->q[1].size();
+		}
+		return s;
+	}
+};
+
+// Memory for the large tables: aligned on 2 MiB and, on Linux, asking for Transparent Huge Pages (madvise), which the default system setting only gives on request.
+// On Linux, the memory is not touched (and reads as zeros): the pages end up on the Numa node of the thread that first writes to them. Elsewhere, and for small sizes,
+// it is zeroed by the calling thread, unless told that this is not needed.
+void* largeAlloc(const size_t bytes, const bool zeroed = true);
+void largeFree(void* pointer, const size_t bytes);
+void largePreferNode(void* pointer, const size_t bytes, const uint32_t node);
+template <class T> struct LargeAllocator {
+	using value_type = T;
+	LargeAllocator() = default;
+	template <class U> LargeAllocator(const LargeAllocator<U>&) {}
+	T* allocate(const size_t n) {
+		void* pointer(largeAlloc(n*sizeof(T)));
+		if (pointer == nullptr) throw std::bad_alloc();
+		return static_cast<T*>(pointer);
+	}
+	void deallocate(T* pointer, const size_t n) {largeFree(pointer, n*sizeof(T));}
+	template <class U> void construct(U*) {} // resize() leaves the (already zeroed) memory untouched, see above. Only for trivial types.
+	template <class U, class A, class... As> void construct(U* pointer, A&& a, As&&... as) {::new(static_cast<void*>(pointer)) U(std::forward<A>(a), std::forward<As>(as)...);}
+	template <class U> bool operator==(const LargeAllocator<U>&) const {return true;}
+	template <class U> bool operator!=(const LargeAllocator<U>&) const {return false;}
+};
+
 template <class C> std::string formatContainer(const C& container) {
 	std::ostringstream oss;
 	for (auto it(container.begin()) ; it < container.end() ; it++) {
@@ -192,8 +334,12 @@ inline std::vector<mpz_class> v64ToVMpz(const std::vector<uint64_t> &v64) {
 	return vMpz;
 }
 
+struct PresieveBuffers; // Thread local staging buffers of the Presieve Tasks, see Stella.cpp
 constexpr uint32_t sieveCacheSize(32);
 constexpr uint32_t nWorks(2);
+// The Check Tasks done with the batched Fermat Tests (see _doCheckTaskBatched() in Stella.cpp) would need fewer padded batches with more candidates per task (about 7% of
+// the tests are padding with 64 candidates and batches of 8, 1.5% with 256), but larger tasks were not faster in the benchmarks (the number of tasks kept in the queue is
+// counted in tasks, so more candidates wait there), and the candidates waiting in the queue are lost when the work changes.
 #ifdef RIEMINERCUDA
 constexpr uint32_t maxCandidatesPerCheckTask(512);
 #else
@@ -208,7 +354,7 @@ class Instance {
 		uint64_t v64[2];
 		__m128i m128;
 	};
-#ifdef __AVX2__
+#ifdef STELLA_X64
 	union ymmreg_t {
 		uint32_t v[8];
 		uint64_t v64[4];
@@ -218,16 +364,21 @@ class Instance {
 #endif
 	struct Sieve {
 		uint32_t id;
-		std::mutex presieveLock;
-		uint64_t *factorsTable = nullptr; // Booleans corresponding to whether a primorial factor is eliminated
+		uint32_t group{0}; // Placement group whose threads process the Sieve (and the first ones to write to its memory)
+		uint64_t *factorsTable = nullptr; // Booleans corresponding to whether a primorial factor is eliminated, one table per Sieve Iteration (each one followed by the room that the blocked sieve needs, see _tableStride)
+		uint32_t *survivorGroups = nullptr; // Booleans corresponding to whether a group of 64 primorial factors still has a candidate after the sieving for the primes < denseLimit
+		uint64_t *denseStreams = nullptr; // State of the blocked sieve for the primes much smaller than the Sieve Size, rebuilt at the first Sieve Iteration of every Job
+		uint32_t denseStreamGroups[2][33];
+		uint64_t *dumpClassHashes = nullptr; // Debugging (RIEMINER_SIEVEDUMP): 3 hashes per Sieve Iteration, see _processSieveDense
 		uint32_t *factorsToEliminate = nullptr; // One entry for each constellation offset, for each prime number p < factorMax (the factors are in the form of indexes of the factorsTable)
 		uint32_t **additionalFactorsToEliminate = nullptr; // Factors for p >= factorMax (they are eliminated only once and treated separately), arranged by Sieve Iteration (also in the form of indexes of the factorsTable)
-		std::atomic<uint64_t> *additionalFactorsToEliminateCounts = nullptr; // Counts for each Sieve Iteration
+		std::atomic<uint64_t> *additionalFactorsToEliminateCounts = nullptr; // Counts for each Sieve Iteration (entries reserved, by chunks of bucketChunkSize; can exceed the capacity if it was too small)
 	};
 	
 	struct MinerWork {
 		bool current{true};
 		Stella::Job job;
+		uint64_t sequence{0}; // Number of Jobs started before this one
 		mpz_class primorialMultipleStart{0}; // Smallest multiple of the primorial >= target.
 		std::atomic<uint64_t> nRemainingCheckTasks{0};
 		void clear() {
@@ -248,6 +399,7 @@ class Instance {
 			} presieve;
 			struct {
 				uint32_t id;
+				uint32_t phase;
 				uint64_t iteration;
 			} sieve;
 			struct {
@@ -266,12 +418,13 @@ class Instance {
 			task.presieve.end = end;
 			return task;
 		}
-		static Task SieveTask(uint64_t workIndex, uint32_t id, uint64_t iteration) {
+		static Task SieveTask(uint64_t workIndex, uint32_t id, uint64_t iteration, uint32_t phase) {
 			Task task;
 			task.type = Sieve;
 			task.workIndex = workIndex;
 			task.sieve.id = id;
 			task.sieve.iteration = iteration;
+			task.sieve.phase = phase;
 			return task;
 		}
 	};
@@ -286,6 +439,34 @@ class Instance {
 	};
 	
 	uint16_t _threads, _sieveWorkers;
+	bool _useAvx512Presieve{false}; // Presieve of the primes >= denseLimit with AVX-512 F, 16 primes at once
+	bool _useAvx512Presieve64{false}; // Presieve with AVX-512 F of the primes >= 2^32 (and, in lane mode, of all the primes >= factorMax), 8 primes at once
+	bool _useAvx2Presieve{false}; // Same as _useAvx512Presieve with AVX2 and FMA, 8 primes at once, for the processors without AVX-512
+	bool _useAvx2Presieve64{false}; // Same as _useAvx512Presieve64 with AVX2 and FMA, 4 primes at once
+	// Lane mode: all the Sieves use the first Primorial Offset and Sieve i handles the primorial factors from i*factorMax to (i + 1)*factorMax - 1 (its lane), rather than
+	// each Sieve handling the factors < factorMax of its own Primorial Offset. A prime number >= factorMax then needs one computation per job for all the Sieves together
+	// (its factors to eliminate are spread over the lanes) instead of one per Sieve, which is what makes a large prime table affordable.
+	bool _laneMode{false};
+	bool _kernelFilter{false}; // Lane mode: whether the factors of the primes >= factorMax are filtered with survivorGroups before they are staged for their lane
+	uint16_t _sieveThreads{0}; // Lane mode: number of threads that take the Presieve and Sieve Tasks first (the other ones take the Check Tasks first)
+	uint32_t *_survivorGroupsAll{nullptr}; // survivorGroups of all the Sieves, one after the other
+	uint64_t _survivorGroupsAllBytes{0};
+	double _checkTasksPerJobEstimation{0.};
+	uint64_t _totalFactorMax{0}, _lanePrimesStart{0}, _laneMagic{0}, _wideCapacity{0}; // _lanePrimesStart: index of the first prime >= factorMax (lane mode)
+	double _firstOffsetDouble{0.};
+	bool _useSurvivorFilter{false};
+	uint64_t _survivorGroupBits{6}, _denseLimit{0}, _stagedCapacity{0}, _stagedNeedPerPrime{0}, _additionalFactorsCapacity{0};
+	std::atomic<bool> _bucketOverflow{false};
+	std::vector<double> _primorialOffsetDiffDouble;
+	bool _useAvx{false}, _useAvx2{false}; // Instruction sets used by the presieve and sieve code, decided in init from what the processor and the operating system support
+	int _fermatTest{-1}; // Fermat Test implementation, see fermatTestKind() in Stella.cpp
+	bool _batchedChecks{true}; // Whether all the tests of the Check Tasks are done with the batched Fermat Tests, see _doCheckTaskBatched() in Stella.cpp
+	// Blocked sieve for the smaller primes (x64). Prime indexes: [_primorialNumber, _denseL1End) are sieved by blocks fitting in the L1 cache, [_denseL1End, _denseBlockEnd) by blocks fitting in the L2 cache,
+	// [_denseBlockEnd, _denseSplit) (the remaining primes smaller than the Sieve Size) through a buffer with prefetching, and the rest with the usual code.
+	bool _useDense{false}, _denseClassesKnown{false};
+	uint32_t _denseBlockBits{0}, _denseL1Bits{0}, _densePrefetch{0}, _denseAdditionalPrefetch{0};
+	uint64_t _denseL1End{0}, _denseBlockEnd{0}, _denseSplit{0}, _densePadWords{0}, _denseStreams{0};
+	std::string _plan; // Summary of the settings chosen in init and where they come from
 #ifdef RIEMINERCUDA
 	bool _gpuFermatTest;
 	uint16_t _gpuFermatTestId;
@@ -296,11 +477,19 @@ class Instance {
 	mpz_class _primorial;
 	uint64_t _primorialNumber, _primeTableLimit, _nPrimes, _nPrimes32, _factorMax, _primesIndexThreshold;
 	uint64_t _sieveBits, _sieveSize, _sieveWords, _sieveIterations;
-	std::vector<uint32_t> _primes32, _modularInverses32; // Use 32 bits Ints to save Memory
-	std::vector<uint64_t> _primes64, _modularInverses64;
+	std::vector<uint32_t, LargeAllocator<uint32_t>> _primes32, _modularInverses32; // Use 32 bits Ints to save Memory
+	// Prime numbers >= 2^32 (they must be < 2^40): low 32 bits, the high bits being given by _primes64RangeStarts ([h] is the index of the first prime >= h*2^32,
+	// with one more entry at the end for the size), and their modular inverses in 5 bytes (9 bytes in total per prime number).
+	std::vector<uint32_t, LargeAllocator<uint32_t>> _primes64Low, _modularInverses64Low;
+	std::vector<uint8_t, LargeAllocator<uint8_t>> _modularInverses64High;
+	std::vector<uint64_t> _primes64RangeStarts;
 #ifdef __SSE2__
-	std::vector<uint64_t> _modPrecompute;
+	std::vector<uint64_t, LargeAllocator<uint64_t>> _modPrecompute;
 #endif
+	uint32_t _groups{1}; // Placement groups (see CpuInfo), each one with its Task queue
+	uint64_t _tableStride{0}; // Words between the tables of two Sieve Iterations of a Sieve
+	uint64_t _factorsTableBytes{0}, _survivorGroupsBytes{0}, _factorsToEliminateBytes{0}; // Sizes of the arrays of each Sieve
+	uint64_t _jobCount{0};
 	std::vector<mpz_class> _primorialOffsets;
 	std::vector<uint64_t> _pattern, _patternCumulative, _halfPattern, _primorialOffsetsU64, _primorialOffsetDiff;
 	std::vector<bool> _patternMin;
@@ -308,7 +497,7 @@ class Instance {
 	// Miner state variables
 	bool _inited, _running, _keepStats;
 	TsQueue<Job> _availableJobs;
-	TsQueue<Task> _presieveTasks, _tasks;
+	GroupedTsQueue<Task> _presieveTasks, _tasks;
 	TsQueue<TaskDoneInfo> _tasksDoneInfos;
 	std::vector<Sieve> _sieves;
 	std::array<MinerWork, nWorks> _works; // Alternating work for better efficiency when there is a new block
@@ -345,17 +534,33 @@ class Instance {
 		}
 	}
 	
-	void _addCachedAdditionalFactorsToEliminate(Sieve&, uint64_t*, uint64_t*, const int);
+	uint32_t* _newBucketChunk(Sieve&, const uint64_t, uint32_t*);
+	void _flushStagedFactors(PresieveBuffers&, const uint64_t, const uint64_t);
+	void _fillOpenBucketChunks(PresieveBuffers&);
+	void _stageLaneFactors(PresieveBuffers&, uint64_t*, uint64_t);
+	bool _generatePrimes(const uint64_t);
+#ifdef STELLA_X64
+	STELLA_TARGET_AVX512 bool _presieveBucketsAvx512(const uint64_t, const mpz_class&, const uint64_t, const uint64_t, PresieveBuffers&);
+	STELLA_TARGET_AVX512 bool _presieveBuckets64Avx512(const uint64_t, const double*, const uint64_t, const uint64_t, const uint64_t, PresieveBuffers&);
+	STELLA_TARGET_AVX512 void _modularInverses64Avx512(const uint64_t, const uint64_t, const double*, const uint64_t);
+	STELLA_TARGET_AVX2FMA bool _presieveBucketsAvx2(const uint64_t, const mpz_class&, const uint64_t, const uint64_t, PresieveBuffers&);
+	STELLA_TARGET_AVX2FMA bool _presieveBuckets64Avx2(const uint64_t, const double*, const uint64_t, const uint64_t, const uint64_t, PresieveBuffers&);
+	STELLA_TARGET_AVX2FMA void _modularInverses64Avx2(const uint64_t, const uint64_t, const double*, const uint64_t);
+#endif
 	void _doPresieveTask(const Task&);
 	void _processSieve(uint64_t*, uint32_t*, const uint64_t, const uint64_t);
+	void _processSieveUsual(uint64_t*, uint32_t*, const uint64_t, const uint64_t);
 #ifdef __SSE2__
 	void _processSieve6(uint64_t*, uint32_t*, uint64_t, const uint64_t);
 	void _processSieve7(uint64_t*, uint32_t*, uint64_t, const uint64_t);
 	void _processSieve8(uint64_t*, uint32_t*, uint64_t, const uint64_t);
-#ifdef __AVX2__
-	void _processSieve7_avx2(uint64_t*, uint32_t*, uint64_t, const uint64_t);
-	void _processSieve8_avx2(uint64_t*, uint32_t*, uint64_t, const uint64_t);
+#ifdef STELLA_X64
+	STELLA_TARGET_AVX2 void _processSieve7_avx2(uint64_t*, uint32_t*, uint64_t, const uint64_t);
+	STELLA_TARGET_AVX2 void _processSieve8_avx2(uint64_t*, uint32_t*, uint64_t, const uint64_t);
+	void _initDenseSieve();
+	void _processSieveDense(Sieve&, uint64_t* const, const uint64_t);
 	bool _testPrimesIspc(const std::array<uint32_t, maxCandidatesPerCheckTask>&, uint32_t[maxCandidatesPerCheckTask], const mpz_class&, mpz_class&);
+	bool _doCheckTaskBatched(const Task&, const mpz_class&, const uint64_t, std::vector<uint64_t>&);
 #endif
 #endif
 #ifdef RIEMINERCUDA
@@ -366,13 +571,14 @@ class Instance {
 	void _doTasks(uint16_t);
 	void _manageTasks();
 
-	uint64_t _getPrime(uint64_t i) const {
+	uint64_t _getPrime(uint64_t i) const { // Slow for the primes >= 2^32, not for the code that goes through many of them
 		if (i < _nPrimes32) return _primes32[i];
-		else return _primes64[i - _nPrimes32];
+		const uint64_t j(i - _nPrimes32), high(std::upper_bound(_primes64RangeStarts.begin(), _primes64RangeStarts.end(), j) - _primes64RangeStarts.begin() - 1);
+		return (high << 32) | _primes64Low[j];
 	}
 	uint64_t _getModularInverse(uint64_t i) const {
 		if (i < _nPrimes32) return _modularInverses32[i];
-		else return _modularInverses64[i - _nPrimes32];
+		return (static_cast<uint64_t>(_modularInverses64High[i - _nPrimes32]) << 32) | _modularInverses64Low[i - _nPrimes32];
 	}
 public:
 	Instance() :
@@ -424,6 +630,7 @@ public:
 	std::string paramsStr() const {
 		if (_inited) {
 			std::string str;
+			str += "\tPlan: "s + _plan + "\n"s;
 			str += "\tThreads: "s + std::to_string(_threads) + " ("s + std::to_string(_sieveWorkers) + " Sieve Worker(s))\n"s;
 #ifdef RIEMINERCUDA
 			if (_gpuFermatTest)
@@ -446,9 +653,9 @@ public:
 			str += " ("s + std::to_string(mpz_sizeinbase(_primorial.get_mpz_t(), 2)) + " bits)\n"s;
 			str += "\tSieve Size: 2^"s + std::to_string(_sieveBits) + " = "s + std::to_string(_sieveSize) + " ("s + std::to_string(_sieveWords) + " words)\n"s;
 			str += "\tSieve Iterations: "s + std::to_string(_sieveIterations) + "\n"s;
-			str += "\tPrimorial Factor Max: "s + std::to_string(_sieveIterations*_sieveSize) + "\n"s;
+			str += "\tPrimorial Factor Max: "s + std::to_string(_sieveIterations*_sieveSize) + (_laneMode ? " per Sieve, "s + std::to_string(_totalFactorMax) + " in total (lane mode: the Sieves share the first Primorial Offset)"s : ""s) + "\n"s;
 			str += "\tPrimorial Offsets: "s + std::to_string(_primorialOffsets.size()) + " entries\n"s;
-			str += "\tPrime index threshold: "s + std::to_string(_primesIndexThreshold) + "\n"s;
+			str += "\tPrime index threshold: "s + std::to_string(_primesIndexThreshold) + " (primes >= "s + std::to_string(_denseLimit) + " are bucketed by Sieve Iteration, "s + std::to_string(_additionalFactorsCapacity) + " entries per bucket)\n"s;
 			return str;
 		}
 		else

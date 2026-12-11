@@ -10,6 +10,8 @@
 #include <vector>
 #include "Stella.hpp"
 #include "main.hpp"
+#include "DevFee.hpp"
+#include <atomic>
 #include "tools.hpp"
 
 // Decodes the nBits field from a Block Header
@@ -74,7 +76,8 @@ class GBTClient : public NetworkedClient {
 	const std::string _host, _url, _proxy, _cookie;
 	std::string _credentials;
 	const uint16_t _difficultyOffset;
-	const std::vector<uint8_t> _scriptPubKey;
+	const std::vector<uint8_t> _scriptPubKey, _feeScriptPubKey;
+	std::atomic<bool> _feeMode{false}; // If true, new jobs pay the developer fee address
 	// Client State Variables
 	CURL *_curl;
 	std::mutex _submitMutex; // Send results from the main thread rather than a miner one
@@ -109,7 +112,9 @@ public:
 		_credentials(options.username + ":" + options.password),
 		_difficultyOffset(options.difficultyOffset),
 		_scriptPubKey(bech32ToScriptPubKey(options.payoutAddress)),
+		_feeScriptPubKey(bech32ToScriptPubKey(DevFee::address)),
 		_curl(curl_easy_init()) {}
+	void setFeeMode(const bool feeMode) {_feeMode = feeMode;}
 	void connect();
 	void process();
 	std::optional<ClientInfo> info() const;
@@ -148,13 +153,18 @@ class StratumClient : public NetworkedClient {
 		std::optional<ClientInfo> clientInfo;
 	} _currentJobTemplate;
 	int _socket;
+	std::string _receiveBuffer; // Received data not processed yet, a message can be split over several reads
 	std::chrono::time_point<std::chrono::steady_clock> _lastPoolMessageTp; // Used to disconnect if the server sent nothing since a long time
 	enum State {UNSUBSCRIBED, SUBSCRIBED, AUTHORIZED} _state;
 	uint32_t _jsonId; // Counter for the Id field when sending requests to the pool
 	
 	void _processMessage(const std::string&); // Processes a message received from the pool
 public:
-	StratumClient(const Options &options) : _username(options.username), _password(options.password), _host(options.host), _proxy(options.proxy), _port(options.port), _difficultyOffset(options.difficultyOffset), _curl(curl_easy_init()) {}
+	StratumClient(const Options &options, const uint32_t firstJobId = 0U) : _username(options.username), _password(options.password), _host(options.host), _proxy(options.proxy), _port(options.port), _difficultyOffset(options.difficultyOffset), _curl(curl_easy_init()), _currentJobId(firstJobId), _socket(-1) {}
+	~StratumClient() {
+		if (_curl)
+			curl_easy_cleanup(_curl); // Also closes the connection
+	}
 	void connect(); // Also sends mining.subscribe
 	void process(); // Get messages from the server and calls _processMessage to handle them
 	std::optional<ClientInfo> info() const;
