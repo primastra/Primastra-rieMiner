@@ -25,7 +25,7 @@ The miner announces the fee at start, and prints when a fee period starts and en
 * Large pages and better thread placement on processors with SMT
 * Pool mode: fixed a bug where a pool message split over several network reads could not be parsed, which caused reconnections and minutes of stale work
 
-In our tests, it is around 6 times faster than the official rieMiner on AMD Zen 4 processors with AVX-512. The gain is smaller on processors without AVX-512. Results depend on the processor and the amount of RAM, so do your own benchmark (Mode = Benchmark) before deciding.
+Compared to the official rieMiner, it is around 7 to 7.5 times faster on AMD Zen 4 processors (with AVX-512), and around 3.6 to 4.4 times faster on Intel processors without AVX-512. Results depend on the processor and the amount of RAM, so do your own benchmark (Mode = Benchmark) before deciding.
 
 More RAM gives a deeper sieve and a better speed: 32 GiB or more is recommended. Memory usage can be limited with the PrimeTableLimit option.
 
